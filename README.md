@@ -1,118 +1,82 @@
 # TFMseg
 
-This repository contains the R code accompanying our work on change point detection and mode-identification in tensor factor models.
-
-**Paper:** *Detection and Mode-Identification of Multiple Change Points in Tensor Factor Models*  
-**arXiv:** https://arxiv.org/abs/2604.11300
-
-## Overview
-
-The repository provides code for:
-
-- change point detection using TFMseg;
-- mode-identification for detected change points;
-- mode-informed loading space estimation;
-- simulation experiments.
-
-The complete simulation results are collected in `simulation.Rmd`. A worked example illustrating the use of TFMseg is provided in `example.Rmd`.
-
-## Repository structure
-
-```text
-TFMseg/
-├── README.md
-├── simulation.Rmd
-├── example.Rmd
-├── data_example.rds
-├── Method_funcs/
-│   ├── SBS.R
-│   ├── global_est.R
-│   ├── TFMseg.R
-│   ├── TFMseg_local_lrv.R
-│   ├── mode_identification.R
-│   └── packages.R
-└── Simulation/
-    ├── DGP.R
-    ├── simu_detection.R
-    ├── multi_hist.R
-    ├── simu_identification.R
-    ├── simu_reest.R
-    └── compare_detect_LR.R
-```
-
-The main files are:
-
-- `SBS.R`: constructs the seeded intervals used by the change point detection procedure.
-- `global_est.R`: implements global PCA estimation for vector, matrix and tensor factor models, including the projected estimator.
-- `TFMseg_local_lrv.R`: implements the main TFMseg change point detection procedure using interval-wise HAC/long-run variance standardisation.
-- `TFMseg.R`: provides an alternative implementation using global HAC/long-run variance standardisation.
-- `mode_identification.R`: implements mode-identification and the corresponding evaluation functions.
-- `DGP.R`: contains the data-generating mechanism for vector, matrix and tensor factor models with multiple change points.
-- `simulation.Rmd`: reproduces the complete simulation analyses and figures reported in the paper.
-- `example.Rmd`: provides a worked example illustrating how to apply TFMseg to a simulated tensor time series.
-- `data_example.rds`: contains the simulated dataset used in `example.Rmd`, generated under setting (S1) of the paper.
-
-`simulation.Rmd` also uses simulation wrappers and plotting functions from the `Simulation/` directory. These helper files should therefore be kept in the repository together with the files listed above.
-
-## Requirements
-
-The code is written in R. The project uses the following R packages:
-
-```r
-tensorMiss
-rTensor
-RTFA
-ggplot2
-dplyr
-tidyr
-kableExtra
-lubridate
-knitr
-scales
-```
-
-To render the R Markdown files, the `rmarkdown` package is also required.
-
-Install any missing CRAN packages in the usual way, for example:
-
-```r
-install.packages(c(
-  "rTensor", "ggplot2", "dplyr", "tidyr",
-  "kableExtra", "lubridate", "knitr",
-  "scales", "rmarkdown"
-))
-```
-
-## Reproducing the simulation results
-
-Clone or download the repository and set the repository root as the working directory.
-
-The required functions can be sourced using repository-relative paths:
-
-```r
-dirs <- c(
-  "Method_funcs",
-  "Simulation"
-)
-
-for (d in dirs) {
-  r_files <- list.files(d, pattern = "\\.R$", full.names = TRUE)
-  for (f in r_files) source(f)
-}
-```
-
-Then render the simulation file from the repository root:
-
-```r
-rmarkdown::render("simulation.Rmd")
-```
-
-Alternatively, open `simulation.Rmd` in RStudio and select **Knit**.
-
-The simulation file reproduces the complete numerical experiments reported in Appendix D, *Complete numerical experiments*, of the paper.
-
-The full simulation grid covers the settings considered in the appendix, including different change point scenarios, temporal dependence structures, change point spacings, tensor dimensions and sample sizes, as well as experiments on mode-identification, mode-informed loading space estimation and missing observations. Running the complete set of experiments may require substantial computation.
+R code for [Detection and Mode-Identification of Multiple Change Points in Tensor Factor Models](https://arxiv.org/abs/2604.11300v2) by Yuqi Zhang, Zetai Cen and Haeran Cho.
 
 ## Example
 
-For a worked example illustrating change point detection and mode-identification using TFMseg, see `example.Rmd`. The example uses the simulated dataset stored in `data_example.rds`.
+Run the following from the repository root. For complete observations with estimated factor numbers, install `RTFA` first.
+
+```r
+source("Method_funcs/TFMseg.R")
+source("Method_funcs/mode_identification.R")
+
+X <- readRDS("data_example.rds")$X
+fit <- TFMseg(X)
+fit$est.cp
+id_modes(fit)$changed
+```
+
+The last dimension of `X` indexes Time. The example returns 400, 799 and 1199, with modes 1, 2 and 3 identified in turn. See [example.Rmd](example.Rmd) for the factor estimates and further options.
+
+| Argument | Meaning |
+| --- | --- |
+| `ranks = NULL` | Estimate the factor numbers. Supply one per mode to fix them. |
+| `n_cps = NULL` | Estimate the number of changes. Use e.g. `n_cps = 3` if it is known. |
+| `threshold = NULL` | Use the calibrated cutoff when estimating the number of changes. |
+| `trim = NULL` | Trim `floor(0.25 * T / log(T))` observations at each end. |
+| `bandwidth = NULL` | Use Bartlett lags up to `floor(T^0.15)`. Zero uses lag zero only. |
+| `tie_breaking = FALSE` | Keep the seeded interval order for ties in length. Set to `TRUE` to favour larger statistics. |
+
+`TFMseg()` estimates the pseudo-factors and standardises the detector separately on each interval. `TFMseg_global_lrv()` uses one covariance estimate for the whole series and its original calibration. For incomplete order-three series, use `NA` for missing observations and install `tensorMiss`.
+
+## Simulations
+
+The computations were tested with R 4.5.0. To use the versions in [renv.lock](renv.lock), install `renv`, run `renv::activate()` in the repository root and then run `renv::restore()` after R restarts. Alternatively, install the direct dependencies from CRAN.
+
+```r
+install.packages(c("RTFA", "tensorMiss", "ggplot2", "ggh4x", "scales",
+                   "knitr", "kableExtra", "rmarkdown"))
+```
+
+Rendering requires Pandoc, which is included with RStudio. Both notebooks source their own functions.
+
+```r
+rmarkdown::render("example.Rmd")
+rmarkdown::render("simulation.Rmd", params = list(quick = TRUE),
+                  output_file = "simulation-trial.html")
+rmarkdown::render("simulation.Rmd")  # full experiment
+```
+
+The trial uses three replications at one setting and omits LR. The full run covers Figures 2–3, Table 1, Figures D.1–D.13 and Tables D.1–D.47. Each section in [simulation.Rmd](simulation.Rmd) gives the corresponding numbers. The notebook uses the fitted detection threshold from Appendix C. It does not repeat the separate threshold calibration or the empirical applications.
+
+The full results, session information and numerical comparison are saved under `results/full/`. The trial writes to `results/trial/`. Use saved results to redraw figures without rerunning the simulations.
+
+```r
+for (f in list.files(c("Method_funcs", "Simulation"), pattern = "[.]R$", full.names = TRUE))
+  source(f)
+
+runs <- readRDS("results/full/simulations.rds")
+plot(runs$s1_uneq, type = "histogram", times = c(400, 1600))
+plot(runs$s1_eq, type = "histogram", compare = runs$miss_eq, times = c(400, 1600))
+plot(runs$s1_eq, type = "runtime", compare = runs$s1_eq_indep)
+plot(runs$s3, type = "boxplot", times = 400, layout = "row", ylim = c(0, 0.05))
+paper_table(runs$s1_uneq, type = "identification")
+```
+
+For one setting, call `simulate_detection()` or `simulate_loadings()` with a vector of sample sizes and a list of dimensions. The original detection summary and HTML table remain available as `out$summary` and `out$table`.
+
+```r
+out <- simulate_detection("S1", dependent = TRUE, spacing = "unequal",
+                          times = 400, dimensions = list(c(10, 10, 10)),
+                          methods = "TFMseg", n_rep = 100)
+out$summary
+mode_summary(out)
+```
+
+## Reproducibility
+
+- Each setting uses seeds 901–1000. The DGP retains the original order of random draws. 
+- The “Exact 3” subset requires three estimates and a hit within `round(2 * log(T))` of every true location. This is the rule behind the reported counts.
+- Identification reuses each retained TFMseg fit. The scaled threshold is 3.8, including S3. The S3 boxplots use only replications with a correctly located change and the correct set of modes.
+
+The two files under `Method_funcs/` implement the method. Under `Simulation/`, `DGP.R` generates data, `detection.R` and `loadings.R` run the experiments, and `LR.R` implements the likelihood-ratio benchmark. The shared grid, figures and tables are in `grid.R`, `plots.R` and `tables.R`.

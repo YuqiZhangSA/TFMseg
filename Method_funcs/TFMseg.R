@@ -1,342 +1,382 @@
-# lower-triangular vectorisation
-vech <- function(M) M[lower.tri(M, diag = TRUE)]
-
-# mode unfolding
-unfold_mode_k <- function(tensor, mode) {
-  dims <- dim(tensor)
-  perm <- c(mode, setdiff(seq_along(dims), mode))
-  unfolded <- aperm(tensor, perm)
-  matrix(unfolded, nrow = dims[mode])
+#' Detect change points in a tensor time series
+#'
+#' Estimate the factor numbers and projected pseudo-factors, then apply
+#' seeded binary segmentation with interval-wise Bartlett standardisation.
+#'
+#' @param X Numeric array of size p1 x ... x pK x T, with time last.
+#'   Use NA for missing observations in an order-three tensor series.
+#' @param ranks Factor numbers, one per mode. NULL estimates them by
+#'   RTFA::TFM_FN (PE), or by tensorMiss for incomplete observations.
+#'   For a vector series (a p x T matrix), supply the rank.
+#' @param n_cps Known number of change points. Leave NULL to estimate it.
+#' @param threshold Detection threshold when n_cps is NULL. By default
+#'   use the calibrated threshold. The selection rule adds 0.005 to it.
+#' @param trim Number of observations trimmed at either end of an interval.
+#'   Defaults to floor(0.25 * T / log(T)).
+#' @param bandwidth Maximum lag in the Bartlett estimator. The default is
+#'   floor(T^0.15). Use zero for contemporaneous covariance only.
+#' @param diagonal Use only the diagonal of the long-run covariance matrix.
+#' @param single_interval Search only the full sample instead of seeded intervals.
+#' @param tie_breaking Keep the original interval order when lengths tie (FALSE).
+#'   Set TRUE to give priority to the larger statistic at equal lengths.
+#' @return A data frame of change points (est.cp), statistics (val), interval
+#'   endpoints (st, ed), trimming and diagnostics. A single NA in est.cp
+#'   denotes no detections. The factors, ranks, loadings and dimensions are
+#'   attributes of this data frame, so id_modes() can reuse the fit.
+#' @examples
+#' X <- readRDS("data_example.rds")$X
+#' fit <- TFMseg(X, tie_breaking = FALSE)
+#' fit$est.cp
+#' attr(fit, "ranks")
+TFMseg <- function(X, ranks = NULL, n_cps = NULL, threshold = NULL,
+                   trim = NULL, bandwidth = NULL, diagonal = TRUE,
+                   single_interval = FALSE, tie_breaking = FALSE) {
+  .fit_tfm(X, ranks, n_cps, threshold, trim, bandwidth, diagonal,
+           single_interval, tie_breaking, local = TRUE)
 }
 
-# next-highest threshold: largest cusum value among non-overlapping intervals
-compute_next_threshold <- function(current_threshold, S, thds, all_results, Time) {
-  cand_candidates <- sort(thds[thds < current_threshold], decreasing = TRUE)
-  
-  for (cand in cand_candidates) {
-    candidate_intervals <- all_results[all_results$val == cand, , drop = FALSE]
-    if (nrow(candidate_intervals) == 0) next
-    
-    for (j in seq_len(nrow(candidate_intervals))) {
-      st <- candidate_intervals$st[j]
-      ed <- candidate_intervals$ed[j]
-      cp <- candidate_intervals$est.cp[j]
-      
-      if (all(S - st < log(Time) | ed - S < log(Time))) {
-        return(list(
-          thd = cand,
-          st = st,
-          ed = ed,
-          cp = cp,
-          len = ed - st,
-          a = min(ed - cp, cp - st)
-        ))
-      }
-    }
-  }
-  
-  return(list(
-    thd = NA_real_, st = NA_integer_, ed = NA_integer_,
-    cp  = NA_integer_, len = NA_integer_, a = NA_real_
-  ))
+#' Detect change points using a single full-sample covariance estimate
+#'
+#' @inheritParams TFMseg
+#' @param trim Defaults to round(0.25 * T / log(T)).
+#' @param bandwidth Defaults to floor(T^0.25).
+#' @return The same columns and attributes as TFMseg().
+TFMseg_global_lrv <- function(X, ranks = NULL, n_cps = NULL, threshold = NULL,
+                              trim = NULL, bandwidth = NULL, diagonal = TRUE,
+                              single_interval = FALSE, tie_breaking = FALSE) {
+  .fit_tfm(X, ranks, n_cps, threshold, trim, bandwidth, diagonal,
+           single_interval, tie_breaking, local = FALSE)
 }
 
-
-
-
-# find single cp on given interval
-find_single_cp_t <- function(D, st, ed, trim) {
-  Time <- ncol(D)
-  st_i <- max(1, as.integer(st))
-  ed_i <- min(Time, as.integer(ed))
-  len <- ed_i - st_i + 1
-  stopifnot(len > 2 * trim + 1)
-  
-  stat <- numeric(len)
-  total <- rowSums(D[, st_i:ed_i, drop = FALSE])
-  lsum <- numeric(nrow(D))
-  
-  for (k in seq_len(len - 1)) {
-    lsum <- lsum + D[, st_i + k - 1]
-    rsum <- total - lsum
-    nL <- k
-    nR <- len - k
-    diff <- rsum / nR - lsum / nL
-    stat[k] <- sqrt((nL * nR) / len) * sqrt(sum(diff^2))
+.fit_tfm <- function(X, ranks, n_cps, threshold, trim, bandwidth, diagonal,
+                     single_interval, tie_breaking, local) {
+  dims <- dim(X)
+  K <- length(dims) - 1L
+  if (!is.numeric(X) || !K %in% 1:3 || any(dims < 1) || dims[K + 1L] < 3L)
+    stop("Supply a numeric array with one to three modes and time last (T >= 3).")
+  if (any(is.infinite(X))) stop("X contains infinite values.")
+  if (!is.null(ranks) && (!is.numeric(ranks) || length(ranks) != K ||
+      any(!is.finite(ranks)) || any(ranks != floor(ranks) | ranks < 1 | ranks > dims[1:K])))
+    stop("Supply one positive integer rank per mode, no larger than its dimension.")
+  if (is.null(ranks) && K == 1L) stop("Supply ranks for a vector series.")
+  if (!is.null(threshold) && !is.null(n_cps))
+    stop("Specify either n_cps or threshold.")
+  if (!is.null(threshold) && (!is.numeric(threshold) || length(threshold) != 1L ||
+                              is.na(threshold))) stop("Supply one numeric threshold.")
+  for (x in list(n_cps, trim, bandwidth)) {
+    if (!is.null(x) && (!is.numeric(x) || length(x) != 1L || !is.finite(x) ||
+                       x < 0 || x != floor(x)))
+      stop("n_cps, trim and bandwidth must be non-negative integers or NULL.")
   }
-  
-  stat[seq_len(trim)] <- 0
-  stat[(len - trim + 1):len] <- 0
-  
-  best_rel <- which.max(stat)
-  best_abs_i <- st_i + best_rel - 1
-  
-  data.frame(
-    est.cp = best_abs_i,
-    val = stat[best_rel],
-    st = st,
-    ed = ed,
-    trim = trim
-  )
+  for (x in list(diagonal, single_interval, tie_breaking)) {
+    if (!is.logical(x) || length(x) != 1L || is.na(x))
+      stop("diagonal, single_interval and tie_breaking must be TRUE or FALSE.")
+  }
+  if (isTRUE(single_interval) && !is.null(n_cps) && n_cps > 1)
+    stop("The full interval yields at most one change point.")
+  if (!is.null(trim) && 2 * trim >= dims[K + 1L])
+    stop("Choose trim so that 2 * trim < T.")
+
+  fit <- .estimate_factors(X, ranks)
+  out <- .segment_factors(fit$G, n_cps, threshold, trim, bandwidth, diagonal,
+                          single_interval, tie_breaking, local)
+  attr(out, "dimensions") <- dims[seq_len(K)]
+  attr(out, "ranks") <- fit$ranks
+  attr(out, "factors") <- fit$G
+  attr(out, "loadings") <- fit$loadings
+  out
 }
 
+# Projected PCA. For segment fits the full sample is centred before slicing.
+.estimate_factors <- function(X, ranks = NULL, start = 1L,
+                              end = tail(dim(X), 1L)) {
+  p <- head(dim(X), -1L)
+  K <- length(p)
+  modes <- seq_len(K)
+  if (anyNA(X)) {
+    if (K != 3L) stop("The missing-data estimator requires three modes.")
+    x <- aperm(.time_slice(X, start:end), c(4, 1:3))
+    est <- tensorMiss::miss_factor_est(x, r = if (is.null(ranks)) 0 else ranks)
+    return(list(G = aperm(est$Ft, c(2:4, 1)), ranks = as.vector(est$r),
+                loadings = est$A))
+  }
 
-# candidates under SBS
-cand_sbs <- function(G, 
-                     G_dim,
-                     trim = NULL,
-                     V.diag = TRUE,
-                     lrv = TRUE,
-                     n = NULL,
-                     single = FALSE) {
-  
-  K <- length(G_dim) 
-  Time <- dim(G)[K + 1]
-  
-  if (is.null(trim)) trim <- round(0.25 * dim(G)[length(G_dim) + 1] / log(dim(G)[length(G_dim) + 1]))
-  trim <- as.integer(trim);  stopifnot(trim >= 0)
-  if (is.null(n)) n <- floor(Time^0.25)
-  
-  if (single) {
-    intervals <- data.frame(st = 0, ed = Time)
-  } else {
-    intervals <- seeded_intervals(Time = Time, minl = floor(0.5*Time/log(Time)))
+  X <- .time_slice(.centre_series(X), start:end)
+  n_time <- end - start + 1L
+  if (is.null(ranks)) {
+    x <- aperm(X, c(K + 1L, modes))
+    ranks <- RTFA::TFM_FN(x, method = "PE")$factor.num
+    rm(x)
   }
-  
-  # for each unfolding
-  D_list <- vector("list", K)
-  for (i in seq_len(K)) {
-    r_i <- G_dim[i]
-    d_i <- r_i * (r_i + 1) / 2
-    GG <- matrix(0, d_i, Time)
-    
-    for (t in seq_len(Time)) {
-      if (K == 1) {
-        g_t <- G[, t]
-        S <- g_t %o% g_t
-      } else {
-        G_pure <- slice_time(G, t)
-        G_mi <- unfold_mode_k(G_pure, i) #r_k\times\rmk (G minus i)
-        S <- G_mi %*% t(G_mi)
-      }
-      GG[, t] <- vech(S)
-    }
-    
-    #GG_0 <- GG - rowMeans(GG)
-    mean_vec <- rowMeans(GG)
-    GG_0 <- sweep(GG, 1, mean_vec, "-")
-    
-    ## long-run covariance HAC
-    V <- GG_0 %*% t(GG_0) / Time
-    if (lrv && n >= 1) {
-      for (ell in seq_len(n)) {
-        temp <- GG_0[, 1:(Time - ell), drop=FALSE] %*% t(GG_0[, (1:(Time - ell)) + ell, drop=FALSE]) / Time
-        w <- 1 - ell / (n + 1)
-        V <- V + w * (temp + t(temp))
-      }
-    }
-    if (V.diag) {
-      if (dim(V)[1] == 1) {
-        d <- V; Vinvhalf <- as.matrix(1 / sqrt(d))
-      } else {
-        d <- diag(V); d[d <= 0] <- min(d[d > 0])
-        Vinvhalf <- diag(1 / sqrt(d))
-      }
-    } else {
-      if (dim(V)[1] == 1) {
-        d <- V; Vinvhalf <- as.matrix(1 / sqrt(d))
-      } else {
-        eg <- eigen(V, symmetric = TRUE)
-        vals <- pmax(eg$values, .Machine$double.eps)
-        Vinvhalf <- diag(1 / sqrt(vals)) %*% t(eg$vectors)
-      }
-    }
-    D_list[[i]] <- Vinvhalf %*% GG_0  
-  }
-  D_stack <- do.call(rbind, D_list)
-  
-  out_rows <- lapply(seq_len(nrow(intervals)), function(j) {
-    iv  <- intervals[j, ]
-    res <- find_single_cp_t(D_stack, iv$st, iv$ed, trim)
-    data.frame(st = res$st,
-               ed = res$ed,
-               est.cp = res$est.cp,
-               val = res$val,
-               trim = res$trim)
+  names(ranks) <- paste0("r_mode", modes)
+  initial <- lapply(modes, function(k) {
+    Z <- matrix(.unfold_series(X, k), nrow = p[k])
+    .leading_vectors(Z %*% t(Z) / n_time, ranks[k])
   })
-  
-  cands <- do.call(rbind, out_rows)
-  rownames(cands) <- NULL
-  cands
+  names(initial) <- paste0("Lambda_init_mode", modes)
+
+  loadings <- lapply(modes, function(k) {
+    if (K == 1L) return(initial[[k]])
+    B <- Reduce(kronecker, rev(initial[-k]))
+    Z <- .unfold_series(X, k)
+    S <- matrix(0, p[k], p[k])
+    for (i in seq_len(n_time)) {
+      Xk <- matrix(.time_slice(Z, i), nrow = p[k])
+      Y <- (1 / prod(p[-k])) * Xk %*% B
+      S <- S + Y %*% t(Y)
+    }
+    .leading_vectors(S / (n_time * p[k]), ranks[k])
+  })
+  names(loadings) <- paste0("Lambda_proj_mode", modes)
+  if (K == 1L) {
+    G <- t(loadings[[1]]) %*% X / prod(p)
+  } else {
+    G <- matrix(0, prod(ranks), n_time)
+    for (i in seq_len(n_time)) {
+      g <- .time_slice(X, i)
+      for (k in modes) g <- .mode_product(g, t(loadings[[k]]), k)
+      G[, i] <- g / prod(p)
+    }
+    dim(G) <- c(ranks, n_time)
+  }
+  list(G = G, ranks = ranks, initial = initial, loadings = loadings)
 }
 
+.centre_series <- function(X) {
+  modes <- seq_len(length(dim(X)) - 1L)
+  sweep(X, modes, apply(X, modes, mean), "-")
+}
 
+.time_slice <- function(X, index) {
+  fields <- rep(list(TRUE), length(dim(X)) - 1L)
+  do.call(`[`, c(list(X), fields, list(index, drop = FALSE)))
+}
 
-# TFMseg under global lrv
-TFMseg <- function(G, G_dim,
-                   trim = round(0.25 * dim(G)[length(G_dim) + 1] / log(dim(G)[length(G_dim) + 1])),
-                   method = c("fixed", "oracle"),
-                   threshold = NULL,
-                   m = NULL,
-                   V.diag = TRUE,
-                   lrv = TRUE,
-                   n = NULL,
-                   single = FALSE,
-                   tie_breaking = TRUE) {
-  
-  method <- match.arg(method)
-  
-  cands <- cand_sbs(G, G_dim,
-                    trim = trim,
-                    V.diag = V.diag,
-                    lrv = lrv,
-                    n = n,
-                    single = single)
-  
-  # sort by interval length (NOT)
-  if(tie_breaking){
-    cands <- cands[order(cands$ed - cands$st, -cands$val, cands$st, cands$ed), , drop = FALSE]
+.unfold_series <- function(X, k) {
+  aperm(X, c(k, seq_along(dim(X))[-k]))
+}
+
+.mode_product <- function(X, A, k) {
+  Z <- matrix(.unfold_series(X, k), nrow = dim(X)[k])
+  Y <- array(A %*% Z, c(nrow(A), dim(X)[-k]))
+  aperm(Y, order(c(k, seq_along(dim(X))[-k])))
+}
+
+.leading_vectors <- function(S, rank) {
+  eigen(S, symmetric = TRUE)$vectors[, seq_len(rank), drop = FALSE] * sqrt(nrow(S))
+}
+
+# Keep the two calibrations separate. The global variant also uses a
+# different trimming convention and a different minimum interval length.
+.detection_threshold <- function(n_time, ranks, local = TRUE) {
+  d <- sum(ranks * (ranks + 1L) / 2L)
+  z <- log(n_time)
+  if (local) {
+    747.0283085 * sqrt(z) + 0.9132869 * sqrt(d) +
+      5538.8887436 * sqrt(1 / z) + 5329.8863270 * log(z) / sqrt(z) -
+      7984.4027860
   } else {
-    cands <- cands[order(cands$ed - cands$st), ]
+    209.8954613 * sqrt(z) + 0.7127491 * sqrt(d) +
+      1566.8875353 * sqrt(1 / z) + 1572.7173337 * log(z) / sqrt(z) -
+      2298.3882769
   }
-  
-  st_vec <- cands$st
-  ed_vec <- cands$ed
-  cp_vec <- cands$est.cp
-  val_vec <- cands$val
-  
-  Time <- dim(G)[length(G_dim) + 1]
-  
+}
 
-  length_sbs <- ed_vec - st_vec
-  bound_vec <- pmin(ed_vec - cp_vec, cp_vec - st_vec) 
-  
-  is_full <- (st_vec == 0 & ed_vec == Time) | (st_vec == 1 & ed_vec == Time)
-  
-  idx_max <- which.max(val_vec)
-  
-  null_max_meta <- list(
-    null_max = val_vec[idx_max],
-    null_max_st = st_vec[idx_max],
-    null_max_ed = ed_vec[idx_max],
-    null_max_cp = cp_vec[idx_max],
-    null_max_len = length_sbs[idx_max],
-    null_max_bound = bound_vec[idx_max]
-  )
-  
-  val_excl <- val_vec[!is_full]
-  null_max_excl <- if (length(val_excl) > 0) max(val_excl, na.rm = TRUE) else NA_real_
-  
-  attach_null_diagnostics <- function(res) {
-    res$null_max <- null_max_meta$null_max
-    res$null_max_excl <- null_max_excl
-    
-    res$null_max_len <- null_max_meta$null_max_len
-    res$null_max_bound <- null_max_meta$null_max_bound
-    res$null_max_st <- null_max_meta$null_max_st
-    res$null_max_ed <- null_max_meta$null_max_ed
-    res$null_max_cp <- null_max_meta$null_max_cp
-    res
+.segment_factors <- function(G, n_cps = NULL, threshold = NULL, trim = NULL,
+                             bandwidth = NULL, diagonal = TRUE,
+                             single_interval = FALSE, tie_breaking = FALSE,
+                             local = TRUE) {
+  ranks <- head(dim(G), -1L)
+  n_time <- tail(dim(G), 1L)
+  if (is.null(trim)) {
+    base <- 0.25 * n_time / log(n_time)
+    trim <- if (local) floor(base) else round(base)
   }
-  
-  if (method == "fixed") {
-    
-    if (is.null(threshold)) {
-      dr <- sum(G_dim * (G_dim + 1L) / 2L)
-      threshold <- 209.8954613 * sqrt(log(Time)) +
-        0.7127491 * sqrt(dr) +
-        1566.8875353 * sqrt(1 / log(Time)) +
-        1572.7173337 * log(log(Time)) / sqrt(log(Time)) -
-        2298.3882769
-    }
-  
-    
-    avail <- which(val_vec >= threshold + 5e-3)
-    sel <- integer(0)
-    
-    while (length(avail) > 0) {
-      k <- avail[1]
-      sel <- c(sel, k)
-      avail <- avail[-1]
-      overlap <- st_vec[avail] < cp_vec[k] & ed_vec[avail] >= cp_vec[k]
-      if (any(overlap)) avail <- avail[!overlap]
-    }
-    
-    if (length(sel) == 0) {
-      res <- data.frame(
-        est.cp = NA_integer_,
-        val = NA_real_,
-        st = NA_integer_,
-        ed = NA_integer_,
-        trim = as.integer(trim),
-        stringsAsFactors = FALSE
-      )
+  trim <- as.integer(trim)
+  if (is.null(bandwidth)) {
+    bandwidth <- if (local) floor(n_time^0.15) else floor(n_time^0.25)
+  }
+  if (is.null(n_cps) && is.null(threshold))
+    threshold <- .detection_threshold(n_time, ranks, local)
+
+  min_length <- if (local) 2 * trim + 1 else floor(0.5 * n_time / log(n_time))
+  intervals <- if (single_interval) data.frame(st = 0, ed = n_time) else
+    .seeded_intervals(n_time, min_length)
+  products <- .factor_products(G, ranks, n_time)
+  if (!local) {
+    full <- do.call(rbind, lapply(products, .standardise,
+                                 bandwidth = bandwidth, diagonal = diagonal, local = FALSE))
+  }
+  candidates <- lapply(seq_len(nrow(intervals)), function(i) {
+    start <- intervals$st[i]
+    end <- intervals$ed[i]
+    # The simulation code includes the left endpoint whenever it is positive.
+    index <- max(1, start):end
+    if (length(index) < 2 * trim + 1L) return(NULL)
+    if (local) {
+      D <- do.call(rbind, lapply(products, function(Z) {
+        .standardise(Z[, index, drop = FALSE], bandwidth, diagonal, TRUE)
+      }))
     } else {
-      res <- cands[sel, , drop = FALSE]
-      res <- res[order(res$est.cp), , drop = FALSE]
-      rownames(res) <- NULL
+      D <- full[, index, drop = FALSE]
     }
-    
-    res <- attach_null_diagnostics(res)
-    return(res)
+    .single_cusum(D, start, end, trim)
+  })
+  candidates <- do.call(rbind, candidates)
+  if (!nrow(intervals) || is.null(candidates)) stop("No interval satisfies the trimming rule.")
+  .select_cps(candidates, n_time, n_cps, threshold, tie_breaking)
+}
+
+.seeded_intervals <- function(n_time, min_length) {
+  layers <- floor(log(4 * log(n_time), base = 2))
+  intervals <- lapply(seq_len(layers), function(h) {
+    half <- as.double(n_time) / (2^h)
+    i <- seq_len(floor(n_time / half) - 1L)
+    a <- pmax(0, floor((i - 1) * half))
+    b <- pmin(n_time, ceiling((i + 1) * half))
+    keep <- b - a >= min_length
+    data.frame(st = as.integer(a[keep]), ed = as.integer(b[keep]))
+  })
+  grid <- unique(do.call(rbind, intervals))
+  grid[order(grid$st, grid$ed), , drop = FALSE]
+}
+
+.factor_products <- function(G, ranks, n_time) {
+  lapply(seq_along(ranks), function(k) {
+    r <- ranks[k]
+    Z <- matrix(0, r * (r + 1) / 2, n_time)
+    for (i in seq_len(n_time)) {
+      if (length(ranks) == 1L) {
+        S <- G[, i] %o% G[, i]
+      } else {
+        A <- matrix(.unfold_series(.time_slice(G, i), k), nrow = r)
+        S <- A %*% t(A)
+      }
+      Z[, i] <- S[lower.tri(S, diag = TRUE)]
+    }
+    Z
+  })
+}
+
+.standardise <- function(Z, bandwidth, diagonal, local) {
+  n <- ncol(Z)
+  lag_max <- min(bandwidth, n - 1L)
+  centred <- sweep(Z, 1L, rowMeans(Z), "-")
+  V <- centred %*% t(centred) / n
+  for (lag in seq_len(lag_max)) {
+    index <- seq_len(n - lag)
+    C <- centred[, index, drop = FALSE] %*% t(centred[, index + lag, drop = FALSE]) / n
+    V <- V + (1 - lag / (lag_max + 1)) * (C + t(C))
   }
-  
-  # oracle
-  if (is.null(m))
-    stop("Must supply 'm' in oracle method.")
-  
-  thds <- sort(unique(val_vec), decreasing = TRUE)
-  sel <- NULL
-  chosen_th <- NA_real_
-  
-  for (thd in thds) {
-    avail <- which(val_vec >= thd)
-    sel_tmp <- integer(0)
-    
-    while (length(sel_tmp) < m && length(avail) > 0) {
-      k <- avail[1]
-      sel_tmp <- c(sel_tmp, k)
-      
-      avail <- avail[-1]
-      overlap <- st_vec[avail] < cp_vec[k] & ed_vec[avail] >= cp_vec[k]
-      if (any(overlap)) avail <- avail[!overlap]
-    }
-    
-    if (length(sel_tmp) == m) {
-      sel <- sel_tmp
-      chosen_th <- thd
-      break
-    }
+  if (local) V <- (V + t(V)) / 2
+  if (diagonal || nrow(V) == 1L) {
+    values <- diag(V)
+  } else {
+    eig <- eigen(V, symmetric = TRUE)
+    values <- eig$values
   }
-  
-  if (is.null(sel))
-    stop(sprintf("Cannot find threshold yielding m = %d", m))
-  
-  res <- cands[sel, , drop = FALSE]
-  res <- res[order(res$est.cp), , drop = FALSE]
-  
-  res$selected_threshold <- chosen_th
-  
-  res <- attach_null_diagnostics(res)
-  
-  S <- res$est.cp
-  all_results <- cands[, c("st", "ed", "est.cp", "val")]
-  
-  next_obj <- compute_next_threshold(
-    current_threshold = chosen_th,
-    S = S,
-    thds = thds,
-    all_results = all_results,
-    Time = Time
-  )
-  
-  res$next_highest_threshold <- next_obj$thd
-  res$next_len <- next_obj$len
-  res$next_bound <- next_obj$a
-  res$next_st <- next_obj$st
-  res$next_ed <- next_obj$ed
-  res$next_cp <- next_obj$cp
-  
-  rownames(res) <- NULL
-  res
+  if (local) {
+    positive <- values[is.finite(values) & values > 1e-8]
+    lower <- if (length(positive)) min(positive) else 1e-8
+    values[!is.finite(values) | values <= lower] <- lower
+  } else if (diagonal) {
+    if (any(values <= 0)) {
+      positive <- values[values > 0]
+      values[values <= 0] <- if (length(positive)) min(positive) else .Machine$double.eps
+    }
+  } else {
+    values <- pmax(values, .Machine$double.eps)
+  }
+  W <- diag(1 / sqrt(values), nrow = nrow(V), ncol = nrow(V))
+  if (!diagonal && nrow(V) > 1L) W <- W %*% t(eig$vectors)
+  if (local) W %*% Z else W %*% centred
+}
+
+.single_cusum <- function(D, start, end, trim) {
+  n <- ncol(D)
+  stat <- numeric(n)
+  total <- rowSums(D)
+  left <- numeric(nrow(D))
+  for (k in seq_len(n - 1L)) {
+    left <- left + D[, k]
+    delta <- (total - left) / (n - k) - left / k
+    stat[k] <- sqrt((k * (n - k)) / n) * sqrt(sum(delta^2))
+  }
+  if (trim > 0L) {
+    stat[seq_len(trim)] <- 0
+    stat[(n - trim + 1):n] <- 0
+  }
+  best <- which.max(stat)
+  data.frame(st = start, ed = end, est.cp = max(1, start) + best - 1,
+             val = stat[best], trim = trim)
+}
+
+# Narrowest over threshold, with the original endpoint and tie conventions.
+.select_cps <- function(candidates, n_time, n_cps, threshold, tie_breaking) {
+  width <- candidates$ed - candidates$st
+  index <- if (tie_breaking) {
+    order(width, -candidates$val, candidates$st, candidates$ed)
+  } else order(width)
+  x <- candidates[index, , drop = FALSE]
+  take <- function(cutoff, limit = Inf) {
+    available <- which(x$val >= cutoff)
+    chosen <- integer()
+    while (length(available) && length(chosen) < limit) {
+      k <- available[1L]
+      chosen <- c(chosen, k)
+      available <- available[-1L]
+      overlap <- x$st[available] < x$est.cp[k] & x$ed[available] >= x$est.cp[k]
+      available <- available[!overlap]
+    }
+    chosen
+  }
+
+  if (is.null(n_cps)) {
+    selected <- take(threshold + 5e-3)
+  } else if (n_cps == 0L) {
+    selected <- integer()
+  } else {
+    for (cutoff in sort(unique(x$val), decreasing = TRUE)) {
+      selected <- take(cutoff, n_cps)
+      if (length(selected) == n_cps) break
+    }
+    if (length(selected) != n_cps)
+      stop("No threshold yields ", n_cps, " change points.")
+  }
+
+  if (length(selected)) {
+    out <- x[selected[order(x$est.cp[selected])], , drop = FALSE]
+  } else {
+    out <- data.frame(est.cp = NA_integer_, val = NA_real_, st = NA_integer_,
+                      ed = NA_integer_, trim = x$trim[1L])
+  }
+  known <- !is.null(n_cps) && n_cps > 0
+  if (known) out$selected_threshold <- cutoff
+
+  best <- x[which.max(x$val), ]
+  other <- x$val[!(x$st %in% 0:1 & x$ed == n_time)]
+  out$null_max <- best$val
+  out$null_max_excl <- if (length(other)) max(other) else NA_real_
+  out$null_max_len <- best$ed - best$st
+  out$null_max_bound <- min(best$ed - best$est.cp, best$est.cp - best$st)
+  out$null_max_st <- best$st
+  out$null_max_ed <- best$ed
+  out$null_max_cp <- best$est.cp
+
+  if (known) {
+    eligible <- which(x$val < cutoff)
+    eligible <- eligible[order(-x$val[eligible])]
+    free <- vapply(eligible, function(i) {
+      all(out$est.cp - x$st[i] < log(n_time) | x$ed[i] - out$est.cp < log(n_time))
+    }, logical(1))
+    next_row <- x[eligible[free][1L], ]
+    out$next_highest_threshold <- next_row$val
+    out$next_len <- next_row$ed - next_row$st
+    out$next_bound <- min(next_row$ed - next_row$est.cp, next_row$est.cp - next_row$st)
+    out$next_st <- next_row$st
+    out$next_ed <- next_row$ed
+    out$next_cp <- next_row$est.cp
+  }
+  rownames(out) <- NULL
+  out
 }

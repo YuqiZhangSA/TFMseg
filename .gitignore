@@ -1,1 +1,9 @@
 .DS_Store
+
+.Rhistory
+.RData
+.Rproj.user/
+results/
+*.html
+*_files/
+*_cache/
