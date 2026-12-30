@@ -54,7 +54,6 @@ simulate_loadings <- function(times = c(400, 800, 1600, 3200),
   true_after <- data$loadings_hist[[truth + 1L]]
   centred <- .centre_series(X)
 
-  # Match the first estimated-rank columns, as in the simulation code.
   error <- function(estimate, target) {
     if (ncol(estimate) > ncol(target)) stop("Estimated rank exceeds the true rank.")
     tensorMiss::fle(estimate, target[, seq_len(ncol(estimate)), drop = FALSE])

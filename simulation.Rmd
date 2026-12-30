@@ -86,10 +86,7 @@ paper_table(tab_s1_eq_indep)
 plot(tab_s1_eq_indep, type = "histogram", times = shown)
 ```
 
-Figure D.3 compares mean runtimes on a logarithmic scale. The bands show
-one empirical standard deviation on either side of the mean. Timings are
-measured on the machine running this notebook. The trial run omits LR and
-this figure.
+Figure D.3 compares mean runtimes on a logarithmic scale. The bands show one empirical standard deviation on either side of the mean. Timings are measured on the machine running this notebook. The trial run omits LR and this figure.
 
 ```{r figure-d3, eval=!params$quick, fig.height=5}
 plot(tab_s1_eq, type = "runtime", compare = tab_s1_eq_indep)
@@ -172,9 +169,7 @@ paper_table(tab_s1_uneq_indep, "identification")
 
 ## S2. Multiple modes
 
-The identifiable sets are $\{1\}$, $\{2\}$ and $\{2,3\}$. Multiplying
-the third loading matrix by $3I$ at the first change leaves its
-trace-normalised covariance unchanged.
+The identifiable sets are $\{1\}$, $\{2\}$ and $\{2,3\}$. Multiplying the third loading matrix by $3I$ at the first change leaves its trace-normalised covariance unchanged.
 
 Tables D.40 and D.41 use equal spacing, with and without serial dependence.
 
@@ -192,9 +187,7 @@ paper_table(tab_s2_uneq_indep, "identification")
 
 # S3. Mode-informed estimation
 
-Under S3 only mode 1 changes, at $\lfloor T/2\rfloor$. We retain runs in
-which TFMseg detects a single change within the accuracy window and the
-identified set is $\{1\}$.
+Under S3 only mode 1 changes, at $\lfloor T/2\rfloor$. We retain runs in which TFMseg detects a single change within the accuracy window and the identified set is $\{1\}$.
 
 ```{r loading-estimation}
 MI_reest <- simulate_loadings(times = times, dimensions = loading_dims,
@@ -218,9 +211,7 @@ plot(MI_reest, type = "boxplot", ylim = limits[seq_along(loading_dims)])
 
 # S1. Missing observations
 
-In each comparison the complete-data estimates come from the earlier
-detection run. The missing-data fit uses `tensorMiss` with the structured
-pattern described in Appendix D.5.
+In each comparison the complete-data estimates come from the earlier detection run. The missing-data fit uses `tensorMiss` with the structured pattern described in Appendix D.5.
 
 ## Equally spaced changes
 
@@ -256,4 +247,21 @@ Table D.47 and Figure D.13 use independent data.
 miss_tab_s1_uneq_indep <- run_detection("S1", FALSE, "unequal", missing = TRUE)
 paper_table(miss_tab_s1_uneq_indep)
 plot(tab_s1_uneq_indep, type = "histogram", compare = miss_tab_s1_uneq_indep, times = shown)
+```
+
+# Save the results
+
+```{r save-results}
+runs <- list(tab_s0, tab_s0_indep, tab_s1_eq, tab_s1_eq_indep,
+             tab_s1_uneq, tab_s1_uneq_indep, tab_s2_eq, tab_s2_eq_indep,
+             tab_s2_uneq, tab_s2_uneq_indep, MI_reest, miss_tab_s1_eq,
+             miss_tab_s1_eq_indep, miss_tab_s1_uneq, miss_tab_s1_uneq_indep)
+names(runs) <- c("s0", "s0_indep", "s1_eq", "s1_eq_indep", "s1_uneq",
+                 "s1_uneq_indep", "s2_eq", "s2_eq_indep", "s2_uneq",
+                 "s2_uneq_indep", "s3", "miss_eq", "miss_eq_indep",
+                 "miss_uneq", "miss_uneq_indep")
+folder <- if (params$quick) "results/trial" else "results/full"
+dir.create(folder, recursive = TRUE, showWarnings = FALSE)
+saveRDS(runs, file.path(folder, "simulations.rds"))
+writeLines(capture.output(sessionInfo()), file.path(folder, "sessionInfo.txt"))
 ```

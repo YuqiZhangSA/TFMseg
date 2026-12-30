@@ -92,8 +92,6 @@ plot.tfm_sim <- function(x, type = NULL, compare = NULL, times = NULL,
   g <- ggplot2::ggplot(data, ggplot2::aes(x = scaled_cp))
   detected <- data[is.finite(data$scaled_cp), , drop = FALSE]
   if (nrow(detected)) {
-    # The two outer bins straddle the plotting limits. Only the interior
-    # bars are displayed in the paper.
     g <- g + ggplot2::geom_histogram(ggplot2::aes(fill = Dataset), data = detected,
                                     binwidth = binwidth, center = centre, na.rm = TRUE,
                                     colour = "black", position = "identity", alpha = alpha) +

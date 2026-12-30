@@ -119,8 +119,6 @@ mode_summary <- function(x, threshold = 3.8, true_cps = FALSE) {
     accurate <- vapply(truth, function(t) any(abs(cps - t) <= window), logical(1))
     result <- list(cps = cps, accuracy = accurate, time = elapsed)
 
-    # Score each fit on its own data. Do not pool locations across methods
-    # or regenerate an independent series with a different dependence setting.
     if (method == "TFMseg" && length(truth)) {
       result$true_scores <- id_modes(fit, cps = truth)$ratio_Tp
       if (length(cps) == length(truth) && all(accurate))
@@ -228,7 +226,6 @@ mode_summary <- function(x, threshold = 3.8, true_cps = FALSE) {
                                     n_rep, "realisations"), notation = "none")
 }
 
-# Keep the same number and accuracy conditions for each method separately.
 .accurate_cps <- function(x) {
   raw <- x$df_raw
   hits <- rowSums(raw[paste0("acc", 1:3)], na.rm = TRUE)

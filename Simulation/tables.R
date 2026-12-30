@@ -55,8 +55,6 @@ paper_table <- function(x, type = c("detection", "identification"),
     kableExtra::add_header_above(groups)
 }
 
-# Format once, leaving the unrounded rates in the simulation object.
-# For example, 39/40 is printed as 0.97 in Tables D.37 and D.43.
 .format_probability <- function(x) {
   out <- sprintf("%.2f", x)
   out[out == "0.00"] <- "0"

@@ -4,7 +4,7 @@
 #' seeded binary segmentation with interval-wise Bartlett standardisation.
 #'
 #' @param X Numeric array of size p1 x ... x pK x T, with time last.
-#'   Use NA for missing observations in an order-three tensor series.
+#'   Use NA for missing entries in matrix or order-three tensor series.
 #' @param ranks Factor numbers, one per mode. NULL estimates them by
 #'   RTFA::TFM_FN (PE), or by tensorMiss for incomplete observations.
 #'   For a vector series (a p x T matrix), supply the rank.
@@ -23,6 +23,8 @@
 #'   endpoints (st, ed), trimming and diagnostics. A single NA in est.cp
 #'   denotes no detections. The factors, ranks, loadings and dimensions are
 #'   attributes of this data frame, so id_modes() can reuse the fit.
+#'   Incomplete matrix series also return the tensorMiss reconstruction
+#'   as attr(fit, "imputation"), with time last.
 #' @examples
 #' X <- readRDS("data_example.rds")$X
 #' fit <- TFMseg(X, tie_breaking = FALSE)
@@ -84,6 +86,7 @@ TFMseg_global_lrv <- function(X, ranks = NULL, n_cps = NULL, threshold = NULL,
   attr(out, "ranks") <- fit$ranks
   attr(out, "factors") <- fit$G
   attr(out, "loadings") <- fit$loadings
+  if (!is.null(fit$imputation)) attr(out, "imputation") <- fit$imputation
   out
 }
 
@@ -94,11 +97,14 @@ TFMseg_global_lrv <- function(X, ranks = NULL, n_cps = NULL, threshold = NULL,
   K <- length(p)
   modes <- seq_len(K)
   if (anyNA(X)) {
-    if (K != 3L) stop("The missing-data estimator requires three modes.")
-    x <- aperm(.time_slice(X, start:end), c(4, 1:3))
+    if (K < 2L) stop("The missing-data estimator requires two or three modes.")
+    x <- aperm(.time_slice(X, start:end), c(K + 1L, modes))
     est <- tensorMiss::miss_factor_est(x, r = if (is.null(ranks)) 0 else ranks)
-    return(list(G = aperm(est$Ft, c(2:4, 1)), ranks = as.vector(est$r),
-                loadings = est$A))
+    time_last <- c(modes + 1L, 1L)
+    fit <- list(G = aperm(est$Ft, time_last), ranks = as.vector(est$r),
+                loadings = est$A)
+    if (K == 2L) fit$imputation <- aperm(est$imputation, time_last)
+    return(fit)
   }
 
   X <- .time_slice(.centre_series(X), start:end)
@@ -166,8 +172,6 @@ TFMseg_global_lrv <- function(X, ranks = NULL, n_cps = NULL, threshold = NULL,
   eigen(S, symmetric = TRUE)$vectors[, seq_len(rank), drop = FALSE] * sqrt(nrow(S))
 }
 
-# Keep the two calibrations separate. The global variant also uses a
-# different trimming convention and a different minimum interval length.
 .detection_threshold <- function(n_time, ranks, local = TRUE) {
   d <- sum(ranks * (ranks + 1L) / 2L)
   z <- log(n_time)
@@ -210,7 +214,6 @@ TFMseg_global_lrv <- function(X, ranks = NULL, n_cps = NULL, threshold = NULL,
   candidates <- lapply(seq_len(nrow(intervals)), function(i) {
     start <- intervals$st[i]
     end <- intervals$ed[i]
-    # The simulation code includes the left endpoint whenever it is positive.
     index <- max(1, start):end
     if (length(index) < 2 * trim + 1L) return(NULL)
     if (local) {
@@ -311,7 +314,7 @@ TFMseg_global_lrv <- function(X, ranks = NULL, n_cps = NULL, threshold = NULL,
              val = stat[best], trim = trim)
 }
 
-# Narrowest over threshold, with the original endpoint and tie conventions.
+# Narrowest over threshold
 .select_cps <- function(candidates, n_time, n_cps, threshold, tie_breaking) {
   width <- candidates$ed - candidates$st
   index <- if (tie_breaking) {

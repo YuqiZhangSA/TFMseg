@@ -1,0 +1,115 @@
+---
+title: "Real data applications of TFMseg"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+params:
+  workers: 1
+---
+
+This notebook reproduces Figures 1, 4, 5 and E.1 of [Zhang, Cen and Cho](https://arxiv.org/abs/2604.11300v2).
+
+```{r setup, message=FALSE}
+source("Method_funcs/TFMseg.R")
+source("Method_funcs/mode_identification.R")
+source("Simulation/LR.R")
+source("Real_data/analysis.R")
+source("Real_data/plots.R")
+
+RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+knitr::opts_chunk$set(message = FALSE, fig.align = "center", out.width = "100%",
+                      dpi = 120, fig.width = 10, fig.height = 5)
+folder <- "results/real_data"
+dir.create(folder, recursive = TRUE, showWarnings = FALSE)
+```
+
+# New York City Yellow Taxi data
+
+## Section 6.1 and Appendix E.1
+
+The three modes index 69 pick-up zones, 69 drop-off zones and 24 hours. The sample covers 2519 business days in 2013–2022. Subtracting the centred 63-day rolling mean leaves 2457 days. The dates below refer to this shorter series.
+
+For each of the 13 rank specifications in (E.1), we start with the saved projected pseudo-factors and run the detection and mode-identification steps. The original count array is large, so we also supply the LR and TenSeg estimates obtained from the rolling-demeaned counts. LR uses the product of the three factor numbers.
+
+```{r taxi}
+taxi <- analyse_taxi(readRDS("Real_data/data/taxi.rds"))
+range(taxi$dates)
+knitr::kable(subset(taxi$changes, rank == "4-2-2"), row.names = FALSE,
+             digits = 3, col.names = c("Rank", "Index", "Date", "Pick-up", "Drop-off", "Hour"))
+taxi$lr[["4-2-2"]]
+length(taxi$tenseg)
+```
+
+## Figure 4
+
+A circle, square and triangle denote the pick-up, drop-off and hour modes. Colour marks an identified mode. The dotted lines show TenSeg estimates. As in the original plot, the LR diamonds are shifted seven days to the right for visibility. The dates stored in `taxi$lr` are unshifted.
+
+```{r figure-4, fig.width=12, fig.height=8}
+fig4 <- plot(taxi)
+fig4
+ggsave(file.path(folder, "figure_4.pdf"), fig4, width = 12, height = 8, device = cairo_pdf)
+```
+
+# Fama–French portfolio returns
+
+## Section 6.2 and Appendix E.2
+
+The monthly returns run from January 1974 to June 2021. We move time to the last dimension and leave the missing entries in place. For each of the nine rank pairs, `TFMseg()` estimates the pseudo-factors with `tensorMiss` and trims six months at each end of an interval.
+
+LR uses the reconstruction at the corresponding rank. TenSeg uses the rank-$(2,2)$ reconstruction, with the CP rank chosen by NORMO. Dates in the output denote the first day of each month.
+
+```{r portfolios}
+returns <- readRDS("Real_data/data/fama_french.rds")
+equal <- analyse_portfolios(aperm(returns$dt_equal, c(2, 3, 1)), workers = params$workers)
+value <- analyse_portfolios(aperm(returns$dt_value, c(2, 3, 1)), workers = params$workers)
+
+rbind(equal = equal$estimated_ranks, value = value$estimated_ranks)
+rbind(equal = lengths(equal$lr), value = lengths(value$lr))
+data.frame(series = c("Equal-weighted", "Value-weighted"),
+           CP_rank = c(equal$cp_rank, value$cp_rank),
+           TenSeg_changes = c(length(equal$tenseg), length(value$tenseg)))
+```
+
+## Figure 5. Equal-weighted returns
+
+Circles denote market equity and squares denote the book-to-equity ratio. The dotted lines give the TenSeg dates. LR detects no change at any of the nine specifications for either series.
+
+```{r figure-5}
+fig5 <- plot(equal)
+fig5
+ggsave(file.path(folder, "figure_5.pdf"), fig5, width = 10, height = 5, device = cairo_pdf)
+```
+
+## Figure E.1. Value-weighted returns
+
+```{r figure-e1}
+figE1 <- plot(value)
+figE1
+ggsave(file.path(folder, "figure_E1.pdf"), figE1, width = 10, height = 5, device = cairo_pdf)
+```
+
+# Figure 1. Mode identification
+
+The left panel uses $(4,2,2)$ for the taxi counts. The right panel uses $(2,2)$ for the equal-weighted returns. Both panels use the same colour scale. Hatching marks statistics above 3.8.
+
+```{r figure-1, fig.width=18}
+fig1 <- plot(taxi, type = "heatmap", compare = equal)
+fig1
+ggsave(file.path(folder, "figure_1.pdf"), fig1, width = 18, height = 5, device = cairo_pdf)
+```
+
+# Save the results
+
+The RDS file contains all three analyses, including the comparator dates. Each CSV lists the TFMseg estimates and scaled mode statistics in the order of the modes in the figures.
+
+```{r save-results}
+results <- list(taxi = taxi, equal = equal, value = value)
+saveRDS(results, file.path(folder, "real_data.rds"))
+for (name in names(results)) {
+  write.csv(results[[name]]$changes, file.path(folder, paste0(name, ".csv")),
+            row.names = FALSE)
+}
+writeLines(capture.output(sessionInfo()), file.path(folder, "sessionInfo.txt"))
+```
+
